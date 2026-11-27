@@ -45,8 +45,34 @@ void dial_items(Dial *d) {
 /* 当前页里有几个子项: 总数减去已翻过的页, 再夹到一页的上限 DIAL_PAGE */
 int dial_child_count(const Dial *d) {
     if (d->active < 0) return 0;
-    int remaining = (int)d->items[d->active].children - d->page * DIAL_PAGE;
-    return remaining < 0 ? 0 : (remaining > DIAL_PAGE ? DIAL_PAGE : remaining);
+    /* 一圈 DIAL_PAGE 个, 放不下就往外再开一圈 (最多 DIAL_RINGS 圈), 不再翻页。 */
+    const int remaining = (int)d->items[d->active].children;
+    const int capacity = DIAL_PAGE * DIAL_RINGS;
+    if (remaining <= 0) return 0;
+    return remaining > capacity ? capacity : remaining;
+}
+
+/* 圈号夹紧 (注意: 这里的参数是圈号, 不是子项下标)。 */
+static int clamp_ring(int ring) {
+    return ring < 0 ? 0 : (ring >= DIAL_RINGS ? DIAL_RINGS - 1 : ring);
+}
+
+/* 第 index 个子项在第几圈 (0 起)。 */
+int dial_child_ring(int index) {
+    return clamp_ring(index / DIAL_PAGE);
+}
+
+float dial_child_ring_inner(int ring) {
+    return DIAL_CHILD_INNER + (float)clamp_ring(ring) * DIAL_CHILD_GAP;
+}
+
+float dial_child_ring_outer(int ring) {
+    return DIAL_CHILD_OUTER + (float)clamp_ring(ring) * DIAL_CHILD_GAP;
+}
+
+/* 图标/文字的落点半径: 落在那一圈的扇环中间。 */
+float dial_child_ring_radius(int ring) {
+    return (dial_child_ring_inner(ring) + dial_child_ring_outer(ring)) * 0.5f;
 }
 
 /*
@@ -55,8 +81,18 @@ int dial_child_count(const Dial *d) {
  * 这个值同时决定扇形的宽度, 所以它一变 dial_child_paths 就会重建几何 (见那边的缓存键)。
  */
 float dial_child_step(const Dial *d) {
-    /* Preserve HTML spacing; large real catalogs use pages to avoid overlap. */
-    return d->active == 4 || d->active == 5 || dial_child_count(d) > 11 ? .32f : .50f;
+    /* 项少时保持"贴着父扇形铺开"的扇形布局 (0.5 / 0.32 两档);
+       项多了(>=10)就改成绕整圈均分 —— 否则 13 项只铺 238 度, 剩下那一大片空着, 看着像
+       "有几个格子没画出来"。均分后首尾都落在父扇形两侧, 仍然是对称的。 */
+    const int count = dial_child_count(d);
+    /* 按"每圈几个"算, 不是按总数: 分了两圈时每圈最多 16 个, 用总数除会把每圈都挤在一边。 */
+    const int per_ring = count > DIAL_PAGE ? DIAL_PAGE : count;
+    float step = d->active == 4 || d->active == 5 || count > 11 ? .32f : .50f;
+    if (per_ring >= 10) {
+        const float even = 2.0f * DIAL_PI / (float)per_ring;
+        if (even > step) step = even;
+    }
+    return step;
 }
 
 /*
@@ -64,13 +100,21 @@ float dial_child_step(const Dial *d) {
  * 不会绕到菜单另一边去。
  */
 float dial_child_angle(const Dial *d, int index) {
+    /* 圈内序号决定角度: 每圈都从同一个角度区间铺开, 所以第二圈会像"外面再长一圈馕"。
+       圈内项数按实际有的算, 一圈没铺满时仍然居中。 */
+    const int ring = dial_child_ring(index);
+    const int within = index - ring * DIAL_PAGE;
+    const int total = dial_child_count(d);
+    int in_ring = total - ring * DIAL_PAGE;
+    if (in_ring > DIAL_PAGE) in_ring = DIAL_PAGE;
+    if (in_ring < 1) in_ring = 1;
     return -DIAL_PI / 2 + d->active * 2 * DIAL_PI / d->count +
-        (index - (dial_child_count(d) - 1) / 2.0f) * dial_child_step(d);
+        ((float)within - (float)(in_ring - 1) / 2.0f) * dial_child_step(d);
 }
 
 /*
  * 现场生成第 child 个子项 (从根项的模板复制过来再改写)。
- * i 是**全局**下标 (d->page*DIAL_PAGE + child), 因为命令值也是按全局顺序排的; 但
+ * i 是**全局**下标 (即 child), 因为命令值也是按全局顺序排的; 但
  * 标签数组 (motion_names 等) 也是按全局下标索引的, 两者必须一致。
  * 每个分支负责三件事: 设置标签 (可能需要 snprintf 到调用方的 text 里)、算出命令值、
  * 以及标出 checked (与 labels 里的当前状态比对)。
@@ -81,7 +125,7 @@ DialItem dial_child_item(const Dial *d, int child, char *text, size_t capacity) 
     DialItem item = {0};
     if (child < 0 || child >= dial_child_count(d)) return item;
     const BongoCatMenuLabels *l = d->labels;
-    size_t i = (size_t)(d->page * DIAL_PAGE + child);
+    const size_t i = (size_t)child;   /* 分页已取消: 子项下标就是 index */
     item = d->items[d->active];
     item.children = 0;
     switch (d->active) {
